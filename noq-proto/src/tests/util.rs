@@ -2524,7 +2524,8 @@ impl Limiter {
 pub(super) struct MixedRouteRouting {
     pub(super) shaped: bool,
     pub(super) departures: VecDeque<Instant>,
-    latency: Duration,
+    pub(super) latency: Duration,
+    pub(super) direct_response_latency: Duration,
 }
 
 impl Default for MixedRouteRouting {
@@ -2533,6 +2534,7 @@ impl Default for MixedRouteRouting {
             shaped: false,
             departures: VecDeque::new(),
             latency: Duration::from_millis(100),
+            direct_response_latency: Duration::from_millis(100),
         }
     }
 }
@@ -2572,7 +2574,12 @@ impl MixedRouteRouting {
                 _ => Pair::SERVER_ADDR,
             },
             dst: Some(transmit.destination.ip()),
-            recv_time: now + self.latency,
+            recv_time: now
+                + if transmit.src_ip == Some(Self::DIRECT.ip()) {
+                    self.direct_response_latency
+                } else {
+                    self.latency
+                },
             congestion_experienced: false,
         }
     }
