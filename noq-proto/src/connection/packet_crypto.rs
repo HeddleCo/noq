@@ -1,4 +1,4 @@
-use alloc::boxed::Box;
+use alloc::{boxed::Box, collections::BTreeMap};
 use core::{
     mem,
     ops::{Index, IndexMut},
@@ -13,11 +13,10 @@ use crate::packet::{Packet, PartialDecode};
 use crate::token::ResetToken;
 use rand::{CryptoRng, RngExt};
 
-use crate::{ConnectionId, Instant, IntMap, Side};
+use crate::{ConnectionId, Instant, Side};
 use crate::{RESET_TOKEN_SIZE, TransportError};
 
 use super::PathId;
-use super::paths::PathIdKey;
 use super::spaces::PacketSpace;
 
 /// Perform key updates this many packets before the AEAD confidentiality limit.
@@ -40,49 +39,26 @@ pub(super) struct DecryptPacketResult {
     pub(super) outgoing_key_update_acked: bool,
     /// Whether the peer has initiated a key update
     pub(super) incoming_key_update: bool,
-    /// Whether the packet was protected with the current 1-RTT keys
-    pub(super) current_keys: bool,
 }
 
 pub(super) struct PrevCrypto {
     /// The keys used for the previous key phase, temporarily retained to decrypt packets sent by
     /// the peer prior to its own key update.
     pub(super) crypto: KeyPair<Box<dyn PacketKey>>,
-    /// When the first incoming packet using the newer keys was received, on any path.
+    /// Per path, the lowest packet number received using newer keys, which ends the interval for
+    /// which these keys are applicable on that path (packet numbers are per path, QUIC-MULTIPATH
+    /// § 2.5). A path that existed when the first newer packet arrived maps to `None` until it
+    /// delivers one; until then these keys stay (C-1509 cap), since anything queued on that path
+    /// still needs them.
     ///
-    /// `None` indicates that we have not yet received a packet using newer keys, which implies
-    /// that the update was locally initiated.
-    pub(super) end_time: Option<Instant>,
-    /// For each path, the number of the first incoming packet using the newer keys.
-    ///
-    /// Incoming packets on a path should be decrypted using these keys iff the path has no entry
-    /// or their packet number is lower.
-    end_packets: IntMap<PathIdKey, u64>,
+    /// Incoming packets should be decrypted using these keys iff this is `None`, their path has
+    /// no end yet, or their packet number is lower. `None` indicates that we have not yet
+    /// received a packet using newer keys, which implies that the update was locally initiated.
+    pub(super) end_packets: Option<BTreeMap<PathId, Option<u64>>>,
     /// Absolute C-1509 retention cap, fixed by the first new-phase packet.
     pub(super) discard_deadline: Option<Instant>,
     /// Whether the following key phase is from a remotely initiated update that we haven't acked
     pub(super) update_unacked: bool,
-}
-
-impl PrevCrypto {
-    /// Whether a packet on `path_id` was sent before the key update reached that path.
-    fn precedes_update(&self, path_id: PathId, packet_number: u64) -> bool {
-        self.end_packets
-            .get(&PathIdKey(path_id))
-            .is_none_or(|end| packet_number < *end)
-    }
-
-    /// Records the first incoming packet using the newer keys on `path_id`.
-    ///
-    /// Only the first call for a path has an effect, later calls are intentionally ignored
-    /// whatever their packet number. Any packet using the newer keys is numbered above every
-    /// packet the peer sent on this path with the previous keys and below any further key
-    /// update, so the first one seen is enough to tell the two apart.
-    pub(super) fn record_end(&mut self, path_id: PathId, packet_number: u64) {
-        self.end_packets
-            .entry(PathIdKey(path_id))
-            .or_insert(packet_number);
-    }
 }
 
 pub(super) struct ZeroRttCrypto {
@@ -262,10 +238,15 @@ impl CryptoState {
             let (_, packet) = self.remote_crypto(space.encryption_level()).unwrap();
             packet
         } else if let Some(prev) = self.prev_crypto.as_ref().filter(|crypto| {
-            // If this packet comes prior to acknowledgment of the key update by the peer on this
-            // path, use the previous keys. Otherwise this must be a remotely-initiated key
-            // update and we let this fall through to the final case.
-            crypto.precedes_update(path_id, packet_number)
+            // If this packet comes prior to acknowledgment of the key update by the peer,
+            // use the previous keys. Otherwise this must be a remotely-initiated key update
+            // and we let this fall through to the final case.
+            crypto.end_packets.as_ref().is_none_or(|ends| {
+                ends.get(&path_id)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|end| packet_number < end)
+            })
         }) {
             &*prev.crypto.remote
         } else {
@@ -297,7 +278,7 @@ impl CryptoState {
 
         let mut outgoing_key_update_acked = false;
         if let Some(ref prev) = self.prev_crypto
-            && prev.end_time.is_none()
+            && prev.end_packets.is_none()
             && packet_key_phase == conn_key_phase
         {
             outgoing_key_update_acked = true;
@@ -321,9 +302,6 @@ impl CryptoState {
             packet_number,
             outgoing_key_update_acked,
             incoming_key_update: crypto_update,
-            current_keys: !packet.header.is_0rtt()
-                && space == SpaceKind::Data
-                && packet_key_phase == conn_key_phase,
         }))
     }
 
@@ -429,7 +407,11 @@ impl CryptoState {
     /// keys. Updates `key_phase` and `key_phase_size` accordingly.
     ///
     /// PANICS: If 1-RTT keys are missing.
-    pub(super) fn update_keys(&mut self, end_packet: Option<(PathId, u64, Instant)>, remote: bool) {
+    pub(super) fn update_keys(
+        &mut self,
+        end_packets: Option<BTreeMap<PathId, Option<u64>>>,
+        remote: bool,
+    ) {
         trace!("executing key update");
         if self.prev_crypto.is_some() {
             self.discard_temporary_keys();
@@ -450,11 +432,7 @@ impl CryptoState {
         );
         self.prev_crypto = Some(PrevCrypto {
             crypto: old,
-            end_time: end_packet.map(|(_, _, time)| time),
-            end_packets: end_packet
-                .map(|(path_id, packet_number, _)| (PathIdKey(path_id), packet_number))
-                .into_iter()
-                .collect(),
+            end_packets,
             discard_deadline: None,
             update_unacked: remote,
         });
