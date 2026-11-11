@@ -62,6 +62,8 @@ impl StreamRecv {
 
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
+    #[cfg(test)]
+    pub(crate) late_ack_checks: core::sync::atomic::AtomicUsize,
     pub(super) side: Side,
     // Set of streams that are currently open, or could be immediately opened by the peer
     pub(super) send: FxHashMap<StreamId, Option<Box<Send>>>,
@@ -159,6 +161,8 @@ impl StreamsState {
         default_incremental: bool,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            late_ack_checks: Default::default(),
             side,
             send: FxHashMap::default(),
             recv: FxHashMap::default(),
@@ -665,6 +669,9 @@ impl StreamsState {
     }
 
     pub(crate) fn is_acknowledged(&self, frame: &frame::StreamMeta) -> bool {
+        #[cfg(test)]
+        self.late_ack_checks
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.send
             .get(&frame.id)
             .and_then(Option::as_ref)
