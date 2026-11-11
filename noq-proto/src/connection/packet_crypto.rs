@@ -58,6 +58,8 @@ pub(super) struct PrevCrypto {
     /// Incoming packets on a path should be decrypted using these keys iff the path has no entry
     /// or their packet number is lower.
     end_packets: IntMap<PathIdKey, u64>,
+    /// Absolute C-1509 retention cap, fixed by the first new-phase packet.
+    pub(super) discard_deadline: Option<Instant>,
     /// Whether the following key phase is from a remotely initiated update that we haven't acked
     pub(super) update_unacked: bool,
 }
@@ -429,6 +431,9 @@ impl CryptoState {
     /// PANICS: If 1-RTT keys are missing.
     pub(super) fn update_keys(&mut self, end_packet: Option<(PathId, u64, Instant)>, remote: bool) {
         trace!("executing key update");
+        if self.prev_crypto.is_some() {
+            self.discard_temporary_keys();
+        }
 
         let new = self
             .session
@@ -450,6 +455,7 @@ impl CryptoState {
                 .map(|(path_id, packet_number, _)| (PathIdKey(path_id), packet_number))
                 .into_iter()
                 .collect(),
+            discard_deadline: None,
             update_unacked: remote,
         });
 
