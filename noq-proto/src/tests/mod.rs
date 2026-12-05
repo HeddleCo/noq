@@ -588,6 +588,58 @@ fn stop_stream() {
 }
 
 #[test]
+fn stop_stream_with_no_connection_credit() {
+    let _guard = subscribe();
+    let mut pair = Pair::new(
+        Default::default(),
+        ServerConfig {
+            transport: Arc::new(TransportConfig {
+                receive_window: 1u32.into(),
+                ..TransportConfig::default()
+            }),
+            ..server_config()
+        },
+    );
+    let (client_ch, server_ch) = pair.connect();
+
+    let filling_stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(
+        pair.client_send(client_ch, filling_stream).write(b"a"),
+        Ok(1)
+    );
+
+    // Let the server open the stream it intends to stop, so the client doesn't
+    // need any credit to make the stream visible to the server.
+    let stopped_stream = pair.server_streams(server_ch).open(Dir::Bi).unwrap();
+    pair.server_send(server_ch, stopped_stream)
+        .write(b"b")
+        .unwrap();
+    pair.drive();
+    assert_eq!(
+        pair.client_streams(client_ch).accept(Dir::Bi),
+        Some(stopped_stream)
+    );
+
+    const ERROR: VarInt = VarInt(42);
+    pair.server_recv(server_ch, stopped_stream)
+        .stop(ERROR)
+        .unwrap();
+    pair.drive();
+    assert_eq!(
+        pair.client_send(client_ch, filling_stream).write(b"c"),
+        Err(WriteError::Blocked)
+    );
+    assert_eq!(
+        pair.client_send(client_ch, stopped_stream).write(b"c"),
+        Err(WriteError::Stopped(ERROR))
+    );
+
+    let mut stream = pair.client_send(client_ch, stopped_stream);
+    stream.reset(ERROR).unwrap();
+    assert_eq!(stream.write(b"c"), Err(WriteError::ClosedStream));
+}
+
+#[test]
 fn reject_self_signed_server_cert() {
     let _guard = subscribe();
     let mut pair = Pair::default();

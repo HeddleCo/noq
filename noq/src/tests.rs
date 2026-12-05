@@ -1049,6 +1049,51 @@ async fn stream_stopped_2() {
 }
 
 #[tokio::test]
+async fn stop_wakes_writer_with_no_connection_credit() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.receive_window(1u32.into());
+    let endpoint = endpoint_with_config(transport);
+    let (client, server) = tokio::try_join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    )
+    .unwrap();
+
+    // Leave this byte unread so the client has no connection credit left.
+    let mut filling_stream = client.open_uni().await.unwrap();
+    filling_stream.write_all(b"a").await.unwrap();
+
+    let (mut peer_send, mut peer_recv) = server.open_bi().await.unwrap();
+    peer_send.write_all(b"b").await.unwrap();
+    let (mut send, _recv) = client.accept_bi().await.unwrap();
+
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let writer = tokio::spawn(async move {
+        let mut write = pin!(send.write(b"c"));
+        tokio::select! {
+            biased;
+            result = &mut write => panic!("writer should park on connection credit: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        parked_tx.send(()).unwrap();
+        write.await
+    });
+    parked_rx.await.unwrap();
+
+    let code = 42u32.into();
+    peer_recv.stop(code).unwrap();
+    // The timeout watches the task, so it can't poll the write and mask a missed wake.
+    let result = tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("STOP_SENDING did not complete the parked write")
+        .unwrap();
+    assert_eq!(result, Err(crate::WriteError::Stopped(code)));
+}
+
+#[tokio::test]
 async fn test_multipath_negotiated() {
     let _logging = subscribe();
     let factory = EndpointFactory::new();
