@@ -293,6 +293,7 @@ impl<'a> SendStream<'a> {
             .get_mut(&self.id)
             .map(get_or_insert_send(max_send_data, default_incremental))
             .ok_or(WriteError::ClosedStream)?;
+        stream.check_writable()?;
 
         if limit == 0 {
             trace!(

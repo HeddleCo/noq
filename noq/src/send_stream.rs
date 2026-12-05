@@ -341,7 +341,8 @@ impl SendStream {
     ///
     /// This measures peer receipt, not application processing. Out-of-order ACKs
     /// advance it; duplicate ACKs, queued writes and sibling streams do not.
-    /// After `finish`, the send state may be freed; use `stopped` to observe completion or connection failure.
+    /// After `finish`, the send state may be freed; use `stopped` to observe completion or
+    /// connection failure.
     pub fn acknowledged_bytes(&self) -> Result<u64, ClosedStream> {
         self.conn
             .lock_without_waking("SendStream::acknowledged_bytes")

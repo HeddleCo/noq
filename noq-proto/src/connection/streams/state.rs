@@ -766,7 +766,7 @@ impl StreamsState {
             .get_mut(&id)
             .map(get_or_insert_send(max_send_data, self.default_incremental))
         {
-            if ss.increase_max_data(offset) {
+            if ss.increase_max_data(offset) && ss.check_writable().is_ok() {
                 if write_limit > 0 {
                     self.events.push_back(StreamEvent::Writable { id });
                 } else if !ss.connection_blocked {
@@ -810,9 +810,8 @@ impl StreamsState {
                 debug_assert!(stream.connection_blocked);
                 stream.connection_blocked = false;
 
-                // If it's no longer sensible to write to a stream (even to detect an error) then
-                // don't report it.
-                if stream.is_writable() && stream.max_data > stream.offset() {
+                // STOP_SENDING already wakes the writer through StreamEvent::Stopped.
+                if stream.check_writable().is_ok() && stream.max_data > stream.offset() {
                     return Some(StreamEvent::Writable { id });
                 }
             }

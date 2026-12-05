@@ -66,12 +66,6 @@ impl Send {
         source: &'a mut S,
         limit: u64,
     ) -> Result<Written, WriteError> {
-        if !self.is_writable() {
-            return Err(WriteError::ClosedStream);
-        }
-        if let Some(error_code) = self.stop_reason {
-            return Err(WriteError::Stopped(error_code));
-        }
         let budget = self.max_data - self.pending.offset();
         if budget == 0 {
             return Err(WriteError::Blocked);
@@ -152,8 +146,14 @@ impl Send {
         self.pending.has_unsent_data() || self.fin_pending
     }
 
-    pub(super) fn is_writable(&self) -> bool {
-        matches!(self.state, SendState::Ready)
+    pub(super) fn check_writable(&self) -> Result<(), WriteError> {
+        if self.state != SendState::Ready {
+            Err(WriteError::ClosedStream)
+        } else if let Some(error_code) = self.stop_reason {
+            Err(WriteError::Stopped(error_code))
+        } else {
+            Ok(())
+        }
     }
 }
 
