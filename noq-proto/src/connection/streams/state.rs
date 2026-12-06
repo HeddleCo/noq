@@ -1015,6 +1015,83 @@ mod tests {
     }
 
     #[test]
+    fn connection_blocked_writers_admit_high_priority_first() {
+        check_connection_blocked_writer_order(1, true);
+    }
+
+    #[test]
+    fn connection_blocked_writers_admit_equal_priorities_fifo() {
+        check_connection_blocked_writer_order(0, false);
+    }
+
+    #[test]
+    fn connection_blocked_writer_cannot_jump_the_queue_by_reblocking() {
+        check_connection_blocked_writer_order(0, true);
+    }
+
+    fn check_connection_blocked_writer_order(first_priority: i32, reblock: bool) {
+        let mut state = make(Side::Client);
+        state.send_window = 1;
+        state.set_params(&TransportParameters {
+            initial_max_data: 16u32.into(),
+            initial_max_stream_data_uni: 16u32.into(),
+            initial_max_streams_uni: 2u32.into(),
+            ..TransportParameters::default()
+        });
+        let conn_state = ConnState::established();
+        let mut pending = Retransmits::default();
+        let mut streams = Streams {
+            state: &mut state,
+            conn_state: &conn_state,
+        };
+        let bulk = streams.open(Dir::Uni).unwrap();
+        let first = streams.open(Dir::Uni).unwrap();
+        SendStream {
+            id: first,
+            state: &mut state,
+            pending: &mut pending,
+            conn_state: &conn_state,
+        }
+        .set_priority(first_priority)
+        .unwrap();
+        let mut write = |state: &mut StreamsState, id, bytes: &[u8]| {
+            SendStream {
+                id,
+                state,
+                pending: &mut pending,
+                conn_state: &conn_state,
+            }
+            .write(bytes)
+        };
+        // The bulk stream filled the one-byte window and was woken to write again.
+        assert_eq!(write(&mut state, bulk, b"a"), Ok(1));
+        if reblock {
+            assert_eq!(write(&mut state, bulk, b"b"), Err(WriteError::Blocked));
+            state.received_ack_of(frame::StreamMeta {
+                id: bulk,
+                offsets: 0..1,
+                fin: false,
+            });
+            assert_eq!(state.poll(), Some(StreamEvent::Writable { id: bulk }));
+            assert_eq!(write(&mut state, bulk, b"b"), Ok(1));
+        }
+
+        assert_eq!(write(&mut state, first, b"c"), Err(WriteError::Blocked));
+        assert_eq!(write(&mut state, bulk, b"d"), Err(WriteError::Blocked));
+        assert_eq!(state.poll(), None);
+
+        let offset = u64::from(reblock);
+        state.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: offset..offset + 1,
+            fin: false,
+        });
+        assert_eq!(state.poll(), Some(StreamEvent::Writable { id: first }));
+        assert_eq!(state.poll(), Some(StreamEvent::Writable { id: bulk }));
+        assert_eq!(state.poll(), None);
+    }
+
+    #[test]
     fn trivial_flow_control() {
         let mut client = StreamsState::new(
             Side::Client,
