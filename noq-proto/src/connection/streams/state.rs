@@ -8,8 +8,8 @@ use core::{cmp::Reverse, convert::TryFrom, mem};
 use tracing::{debug, trace};
 
 use super::{
-    PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
-    StreamHalf,
+    ConnectionBlocked, PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit,
+    StreamEvent, StreamHalf,
 };
 use crate::{
     Dir, FxHashMap, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
@@ -151,16 +151,21 @@ pub(super) struct BlockedWriters {
 
 impl BlockedWriters {
     pub(super) fn insert(&mut self, id: StreamId, stream: &mut Send) {
-        if stream.connection_blocked.is_none() {
-            let order = Reverse(self.next_order);
-            self.next_order += 1;
-            self.streams.insert((stream.priority, order, id));
-            stream.connection_blocked = Some(order);
-        }
+        let order = match stream.connection_blocked {
+            ConnectionBlocked::Ready => {
+                let order = Reverse(self.next_order);
+                self.next_order += 1;
+                order
+            }
+            ConnectionBlocked::Queued(_) => return,
+            ConnectionBlocked::Notified(order) => order,
+        };
+        self.streams.insert((stream.priority, order, id));
+        stream.connection_blocked = ConnectionBlocked::Queued(order);
     }
 
     pub(super) fn set_priority(&mut self, id: StreamId, stream: &mut Send, priority: i32) {
-        if let Some(order) = stream.connection_blocked {
+        if let ConnectionBlocked::Queued(order) = stream.connection_blocked {
             self.streams.remove(&(stream.priority, order, id));
             self.streams.insert((priority, order, id));
         }
@@ -795,13 +800,14 @@ impl StreamsState {
                     continue;
                 };
 
-                let blocked_order = stream.connection_blocked.take();
-                debug_assert_eq!(blocked_order, Some(order));
+                debug_assert_eq!(stream.connection_blocked, ConnectionBlocked::Queued(order));
 
                 // STOP_SENDING already wakes the writer through StreamEvent::Stopped.
                 if stream.check_writable().is_ok() && stream.max_data > stream.offset() {
+                    stream.connection_blocked = ConnectionBlocked::Notified(order);
                     return Some(StreamEvent::Writable { id });
                 }
+                stream.connection_blocked = ConnectionBlocked::Ready;
             }
         }
 

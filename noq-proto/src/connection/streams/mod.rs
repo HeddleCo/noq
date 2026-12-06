@@ -18,7 +18,7 @@ pub use recv::{Chunks, ReadError, ReadableError};
 
 mod send;
 pub(crate) use send::{ByteSlice, BytesArray, Written};
-use send::{BytesSource, Send, SendState};
+use send::{BytesSource, ConnectionBlocked, Send, SendState};
 pub use send::{FinishError, WriteError};
 
 mod state;
@@ -296,6 +296,9 @@ impl<'a> SendStream<'a> {
             );
             self.state.connection_blocked.insert(self.id, stream);
             return Err(WriteError::Blocked);
+        }
+        if matches!(stream.connection_blocked, ConnectionBlocked::Notified(_)) {
+            stream.connection_blocked = ConnectionBlocked::Ready;
         }
 
         let was_pending = stream.is_pending();
