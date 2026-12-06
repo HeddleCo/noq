@@ -300,10 +300,7 @@ impl<'a> SendStream<'a> {
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
                 "write blocked by connection-level flow control or send window"
             );
-            if !stream.connection_blocked {
-                stream.connection_blocked = true;
-                self.state.connection_blocked.push(self.id);
-            }
+            self.state.connection_blocked.insert(self.id, stream);
             return Err(WriteError::Blocked);
         }
 
@@ -419,7 +416,9 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data, default_incremental))
             .ok_or(ClosedStream { _private: () })?;
 
-        stream.priority = priority;
+        self.state
+            .connection_blocked
+            .set_priority(self.id, stream, priority);
         Ok(())
     }
 

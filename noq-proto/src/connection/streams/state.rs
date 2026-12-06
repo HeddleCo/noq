@@ -1,5 +1,9 @@
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use core::{convert::TryFrom, mem};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeSet, VecDeque},
+    vec::Vec,
+};
+use core::{cmp::Reverse, convert::TryFrom, mem};
 
 use tracing::{debug, trace};
 
@@ -103,10 +107,8 @@ pub struct StreamsState {
     pub(super) pending: PendingStreamsQueue,
 
     events: VecDeque<StreamEvent>,
-    /// Streams blocked on connection-level flow control or stream window space
-    ///
-    /// Streams are only added to this list when a write fails.
-    pub(super) connection_blocked: Vec<StreamId>,
+    /// Streams blocked on connection-level flow control or send window space.
+    pub(super) connection_blocked: BlockedWriters,
     /// Connection-level flow control budget dictated by the peer
     pub(super) max_data: u64,
     /// The initial receive window
@@ -149,6 +151,32 @@ pub struct StreamsState {
     pub(super) default_incremental: bool,
 }
 
+#[derive(Default)]
+pub(super) struct BlockedWriters {
+    // Highest priority first, then earliest blocking order.
+    streams: BTreeSet<(i32, Reverse<u64>, StreamId)>,
+    next_order: u64,
+}
+
+impl BlockedWriters {
+    pub(super) fn insert(&mut self, id: StreamId, stream: &mut Send) {
+        if stream.connection_blocked.is_none() {
+            let order = Reverse(self.next_order);
+            self.next_order += 1;
+            self.streams.insert((stream.priority, order, id));
+            stream.connection_blocked = Some(order);
+        }
+    }
+
+    pub(super) fn set_priority(&mut self, id: StreamId, stream: &mut Send, priority: i32) {
+        if let Some(order) = stream.connection_blocked {
+            self.streams.remove(&(stream.priority, order, id));
+            self.streams.insert((priority, order, id));
+        }
+        stream.priority = priority;
+    }
+}
+
 impl StreamsState {
     #[allow(unreachable_pub)] // fuzzing only
     pub fn new(
@@ -180,7 +208,7 @@ impl StreamsState {
             send_streams: 0,
             pending: PendingStreamsQueue::new(),
             events: VecDeque::new(),
-            connection_blocked: Vec::new(),
+            connection_blocked: BlockedWriters::default(),
             max_data: 0,
             receive_window: receive_window.into(),
             local_max_data: receive_window.into(),
@@ -249,7 +277,7 @@ impl StreamsState {
         self.pending.clear();
         self.send_streams = 0;
         self.data_sent = 0;
-        self.connection_blocked.clear();
+        self.connection_blocked.streams.clear();
     }
 
     /// Process incoming stream frame
@@ -769,12 +797,11 @@ impl StreamsState {
             if ss.increase_max_data(offset) && ss.check_writable().is_ok() {
                 if write_limit > 0 {
                     self.events.push_back(StreamEvent::Writable { id });
-                } else if !ss.connection_blocked {
+                } else {
                     // The stream is still blocked on the connection flow control
                     // window. In order to get unblocked when the window relaxes
                     // it needs to be in the connection blocked list.
-                    ss.connection_blocked = true;
-                    self.connection_blocked.push(id);
+                    self.connection_blocked.insert(id, ss);
                 }
             }
         } else if id.initiator() == self.side && self.is_local_unopened(id) {
@@ -802,13 +829,13 @@ impl StreamsState {
         }
 
         if self.write_limit() > 0 {
-            while let Some(id) = self.connection_blocked.pop() {
+            while let Some((_, order, id)) = self.connection_blocked.streams.pop_last() {
                 let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
                     continue;
                 };
 
-                debug_assert!(stream.connection_blocked);
-                stream.connection_blocked = false;
+                let blocked_order = stream.connection_blocked.take();
+                debug_assert_eq!(blocked_order, Some(order));
 
                 // STOP_SENDING already wakes the writer through StreamEvent::Stopped.
                 if stream.check_writable().is_ok() && stream.max_data > stream.offset() {
@@ -1076,7 +1103,7 @@ mod tests {
         state.set_params(&TransportParameters {
             initial_max_data: 16u32.into(),
             initial_max_stream_data_uni: 16u32.into(),
-            initial_max_streams_uni: 2u32.into(),
+            initial_max_streams_uni: 3u32.into(),
             ..TransportParameters::default()
         });
         let conn_state = ConnState::established();
@@ -1087,6 +1114,7 @@ mod tests {
         };
         let bulk = streams.open(Dir::Uni).unwrap();
         let first = streams.open(Dir::Uni).unwrap();
+        let last = streams.open(Dir::Uni).unwrap();
         SendStream {
             id: first,
             state: &mut state,
@@ -1119,7 +1147,19 @@ mod tests {
 
         assert_eq!(write(&mut state, first, b"c"), Err(WriteError::Blocked));
         assert_eq!(write(&mut state, bulk, b"d"), Err(WriteError::Blocked));
+        assert_eq!(write(&mut state, last, b"e"), Err(WriteError::Blocked));
         assert_eq!(state.poll(), None);
+
+        if first_priority > 0 {
+            SendStream {
+                id: last,
+                state: &mut state,
+                pending: &mut pending,
+                conn_state: &conn_state,
+            }
+            .set_priority(first_priority + 1)
+            .unwrap();
+        }
 
         let offset = u64::from(reblock);
         state.received_ack_of(frame::StreamMeta {
@@ -1127,8 +1167,14 @@ mod tests {
             offsets: offset..offset + 1,
             fin: false,
         });
+        if first_priority > 0 {
+            assert_eq!(state.poll(), Some(StreamEvent::Writable { id: last }));
+        }
         assert_eq!(state.poll(), Some(StreamEvent::Writable { id: first }));
         assert_eq!(state.poll(), Some(StreamEvent::Writable { id: bulk }));
+        if first_priority == 0 {
+            assert_eq!(state.poll(), Some(StreamEvent::Writable { id: last }));
+        }
         assert_eq!(state.poll(), None);
     }
 
