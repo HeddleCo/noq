@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use bytes::Bytes;
+use core::cmp::Reverse;
 use thiserror::Error;
 
 use crate::{
@@ -18,8 +19,8 @@ pub(super) struct Send {
     ///
     /// Even if we don't have any new data.
     pub(super) fin_pending: bool,
-    /// Whether this stream is in the `connection_blocked` list of `Streams`
-    pub(super) connection_blocked: bool,
+    /// The stream's FIFO position while waiting for connection credit.
+    pub(super) connection_blocked: Option<Reverse<u64>>,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
     pub(super) stop_reason: Option<VarInt>,
 }
@@ -32,7 +33,7 @@ impl Send {
             pending: SendBuffer::new(),
             priority: 0,
             fin_pending: false,
-            connection_blocked: false,
+            connection_blocked: None,
             stop_reason: None,
         })
     }
