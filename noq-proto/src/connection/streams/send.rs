@@ -22,8 +22,7 @@ pub(super) struct Send {
     ///
     /// Even if we don't have any new data.
     pub(super) fin_pending: bool,
-    /// The stream's FIFO position while waiting for connection credit.
-    pub(super) connection_blocked: Option<Reverse<u64>>,
+    pub(super) connection_blocked: ConnectionBlocked,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
     pub(super) stop_reason: Option<VarInt>,
 }
@@ -38,7 +37,7 @@ impl Send {
             incremental,
             affinity: StreamAffinity::Any,
             fin_pending: false,
-            connection_blocked: None,
+            connection_blocked: ConnectionBlocked::Ready,
             stop_reason: None,
         })
     }
@@ -156,6 +155,15 @@ impl Send {
             Ok(())
         }
     }
+}
+
+/// A writable event can wake a writer without enough credit for it to write.
+/// Keep its FIFO position until it gets an opportunity to use the credit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConnectionBlocked {
+    Ready,
+    Queued(Reverse<u64>),
+    Notified(Reverse<u64>),
 }
 
 /// A [`BytesSource`] implementation for `&'a mut [Bytes]`
